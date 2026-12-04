@@ -12,7 +12,7 @@ const COMMANDS = [
     options: [
       { type: 3, name: "title", description: "과제명", required: true, max_length: 100 },
       { type: 3, name: "subject", description: "과목", required: true, autocomplete: true },
-      { type: 3, name: "due", description: "마감일 (예: 2026-12-15)" },
+      { type: 3, name: "due", description: "마감일 8자리 (예: 20261215)" },
       { type: 3, name: "priority", description: "우선순위 (기본: 보통)", choices: ["높음", "보통", "낮음"].map((v) => ({ name: v, value: v })) },
       { type: 10, name: "hours", description: "예상 소요 시간 (hour, 30분 = 0.5)", min_value: 0.5, max_value: 100 },
     ],
@@ -100,14 +100,14 @@ const todayKST = () => new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().s
 
 async function addTask(env, input) {
   const title = input.title.trim();
-  const due = input.due?.trim();
+  const due = input.due?.trim().replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
   const priority = input.priority || "보통";
-  if (!title) return "과제명이 비었다. 등록 안 했다.";
-  if (due && !isValidDate(due)) return "마감일은 2026-12-15 형식으로 연도까지 써라. 등록 안 했다.";
-  if (due && due < todayKST()) return `${due}는 지난 날짜다. 연도를 확인해라. 등록 안 했다.`;
+  if (!title) return "과제명이 비었습니다. 등록 실패.";
+  if (due && !isValidDate(due)) return "마감일은 20261215처럼 연도까지 8자리로 작성하십시오. 등록 실패.";
+  if (due && due < todayKST()) return `${due}는 지난 날짜입니다. 연도를 확인하십시오. 등록 실패.`;
 
   const subjects = await subjectNames(env);
-  if (!subjects.includes(input.subject)) return `없는 과목이다. 목록에서 골라라: ${subjects.join(", ")}`;
+  if (!subjects.includes(input.subject)) return `존재하지 않는 과목입니다. 목록에서 고르십시오.: ${subjects.join(", ")}`;
 
   const properties = {
     과제명: { title: [{ text: { content: title } }] },
@@ -127,11 +127,11 @@ async function addTask(env, input) {
 
 async function completeTask(env, input) {
   const id = input.task;
-  if (!/^[0-9a-f]{8}-?(?:[0-9a-f]{4}-?){3}[0-9a-f]{12}$/i.test(id)) return "자동완성 목록에서 과제를 골라라.";
+  if (!/^[0-9a-f]{8}-?(?:[0-9a-f]{4}-?){3}[0-9a-f]{12}$/i.test(id)) return "자동완성 목록에서 과제를 고르십시오.";
 
   const page = await notion(env, `pages/${id}`);
   if (page.parent?.data_source_id?.replaceAll("-", "") !== TASKS_DS.replaceAll("-", "")) {
-    return "과제 관리 DB의 항목이 아니다.";
+    return "과제 관리 DB의 항목이 아님.";
   }
   await notion(env, `pages/${id}`, "PATCH", {
     properties: { 상태: { status: { name: "완료" } }, "남은 작업 시간": { number: 0 } },
@@ -167,7 +167,7 @@ function formatTasks(pages, hasMore) {
     };
   });
 
-  if (tasks.length === 0) return "미완료 과제 없다.";
+  if (tasks.length === 0) return "미완료 과제 없음.";
 
   // 마감 임박 순, 같으면 우선순위 순. 마감일 없는 과제는 뒤로.
   tasks.sort(
@@ -238,7 +238,7 @@ async function handleInteraction(request, env, ctx) {
     return Response.json({ type: 8, data: { choices } });
   }
 
-  if (!allowed) return privateReply("권한 없다.");
+  if (!allowed) return privateReply("권한 없음.");
 
   const input = Object.fromEntries((interaction.data?.options ?? []).map((o) => [o.name, o.value]));
   const jobs = {
@@ -248,7 +248,7 @@ async function handleInteraction(request, env, ctx) {
     done: () => completeTask(env, input),
   };
   const job = interaction.type === 2 && jobs[interaction.data.name];
-  if (!job) return privateReply("알 수 없는 명령어다.");
+  if (!job) return privateReply("알 수 없는 명령어입니다.");
 
   // 먼저 "처리 중"을 보내고(3초 제한), 결과는 나중에 채운다. flags 64 = 나만 보기
   ctx.waitUntil(runAndReply(interaction, job));
