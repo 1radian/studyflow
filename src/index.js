@@ -2,7 +2,7 @@ const NOTION_VERSION = "2025-09-03";
 const TASKS_DS = "42a60586-8a29-8009-9cf8-000bf01c35a6";
 const AVAIL_DS = "42a60586-8a29-80a7-adcb-000b9849d16e";
 const PLANS_DS = "42c60586-8a29-819c-8704-000bbddeb7da";
-const USER_AGENT = "DiscordBot (https://github.com/1radian/studyflow, 0.8)";
+const USER_AGENT = "DiscordBot (https://github.com/1radian/studyflow, 0.9)";
 const GEMINI_MODEL = "gemini-3.8-flash"; // 환경 변수 GEMINI_MODEL로 바꿀 수 있음
 const PRIORITY = { 높음: 0, 보통: 1, 낮음: 2 };
 const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
@@ -63,7 +63,7 @@ const COMMANDS = [
   {
     name: "clear",
     description: "일정 한꺼번에 지우기 (확인 버튼 후 노션 휴지통으로 이동)",
-    options: [text("scope", "지울 범위", { required: true, choices: choices("계획", "완료", "전부") })],
+    options: [text("scope", "지울 범위", { required: true, choices: choices("과제", "계획", "시간", "완료", "전부") })],
   },
   { name: "today", description: "오늘 학습 계획" },
   { name: "weekly", description: "오늘부터 7일 학습 계획 초안 생성" },
@@ -93,7 +93,7 @@ const HELP_TEXT = [
   "`/schedule` 공부 가능 시간 조회. `day:월 hours:2` 기본 설정, `date:20261225 hours:0` 예외 설정",
   "`/weekly` 7일 계획 초안 | `/replan` 오늘부터 재생성 | `/today` 오늘 계획 (완료 버튼 포함)",
   "`/report` 일일/주간 보고를 지금 채널에 전송 (자동 보고 미리보기)",
-  "`/clear scope:계획|완료|전부` 학습 계획 / 완료된 과제 / 모든 과제와 계획을 지움. 확인 버튼 후 노션 휴지통으로 이동(복원 가능). 공부 가능 시간은 안 지움.",
+  "`/clear scope:` 과제(전체 과제) | 계획(학습 계획) | 시간(공부 가능 시간 초기화) | 완료(완료된 과제만) | 전부(셋 다). 확인 버튼을 눌러야 실행되고 삭제분은 노션 휴지통에서 복원 가능.",
   "`/analyze` 안내문 사진/PDF에서 과제 추출 후 [등록]. `/replan ai:True` 는 AI 검토 의견 추가. AI는 하루 10회, 한 달 100회까지.",
   "날짜는 8자리(20261215), 시간 단위는 hour(30분 = 0.5). `/edit`에서 `없음`을 쓰면 해당 항목 삭제.",
   "계획은 초안이며 [승인]을 눌러야 `/today`에 반영됨. 자동 보고(매일 07:00 일일, 일요일 20:00 주간 초안)는 시크릿 DISCORD_CHANNEL_ID 채널로 전송됨.",
@@ -1157,47 +1157,59 @@ async function withAiReview(env, result) {
 
 // ---------------------------------------------------------------- 일정 일괄 삭제
 
-const CLEAR_SCOPES = { 계획: "plan", 완료: "done", 전부: "all" };
-const CLEAR_LABEL = { plan: "학습 계획 전체", done: "완료된 과제", all: "모든 과제와 학습 계획" };
-const CLEAR_LIMIT = 36; // 한 번에 휴지통으로 보낼 수 있는 상한 (무료 플랜 호출 제한)
+const CLEAR_SCOPES = { 과제: "task", 계획: "plan", 시간: "time", 완료: "done", 전부: "all" };
+const CLEAR_LABEL = {
+  task: "모든 과제",
+  plan: "학습 계획 전체",
+  time: "공부 가능 시간 (초기화)",
+  done: "완료된 과제",
+  all: "모든 과제, 학습 계획, 공부 가능 시간",
+};
+const CLEAR_LIMIT = 36; // 한 번에 처리할 수 있는 상한 (무료 플랜 호출 제한)
 
-// 지울 대상을 모은다. 학습 계획을 먼저, 과제를 나중에 둔다.
+// 지울 대상을 모은다. 학습 계획, 과제, 공부 가능 시간 순서.
 async function collectClearTargets(env, scope) {
   const targets = [];
   let more = false;
-  if (scope === "plan" || scope === "all") {
-    const data = await queryDS(env, PLANS_DS, { page_size: 100 });
-    targets.push(...data.results.map((page) => ({ id: page.id, kind: "계획" })));
+  const add = (data, kind, action = "trash") => {
+    targets.push(...data.results.map((page) => ({ id: page.id, kind, action, page })));
     more = more || data.has_more;
+  };
+  if (scope === "plan" || scope === "all") add(await queryDS(env, PLANS_DS, { page_size: 100 }), "계획");
+  if (scope === "task" || scope === "all") add(await queryDS(env, TASKS_DS, { page_size: 100 }), "과제");
+  if (scope === "done") {
+    add(await queryDS(env, TASKS_DS, { filter: { property: "상태", status: { equals: "완료" } }, page_size: 100 }), "과제");
   }
-  if (scope === "done" || scope === "all") {
-    const data = await queryDS(env, TASKS_DS, {
-      filter: scope === "done" ? { property: "상태", status: { equals: "완료" } } : undefined,
-      page_size: 100,
-    });
-    targets.push(...data.results.map((page) => ({ id: page.id, kind: "과제" })));
+  if (scope === "time" || scope === "all") {
+    // 요일별 기본 7행은 뼈대라서 지우지 않고 시간만 비운다. 날짜 예외 행은 휴지통으로 보낸다.
+    const data = await queryDS(env, AVAIL_DS, { page_size: 100 });
+    for (const page of data.results) {
+      if (page.properties["구분"]?.select?.name === "예외") targets.push({ id: page.id, kind: "시간", action: "trash" });
+      else if (page.properties["가능 시간"]?.number != null) targets.push({ id: page.id, kind: "시간", action: "reset" });
+    }
     more = more || data.has_more;
   }
   return { targets, more };
 }
 
 const countKinds = (targets) => {
-  const tasks = targets.filter((t) => t.kind === "과제").length;
-  const plans = targets.length - tasks;
-  return [tasks && `과제 ${tasks}건`, plans && `계획 ${plans}건`].filter(Boolean).join(", ");
+  const n = (kind) => targets.filter((t) => t.kind === kind).length;
+  return [["과제", "과제"], ["계획", "학습 계획"], ["시간", "공부 가능 시간"]]
+    .map(([kind, label]) => n(kind) && `${label} ${n(kind)}건`)
+    .filter(Boolean)
+    .join(", ");
 };
 
 async function clearPreview(env, { scope }) {
   const key = CLEAR_SCOPES[scope];
-  if (!key) return "scope는 계획, 완료, 전부 중에서 고르십시오.";
+  if (!key) return "scope는 과제, 계획, 시간, 완료, 전부 중에서 고르십시오.";
   const { targets, more } = await collectClearTargets(env, key);
   if (targets.length === 0) return `지울 항목이 없습니다. (${CLEAR_LABEL[key]})`;
-  const lines = [
-    `**${CLEAR_LABEL[key]} 삭제 확인**`,
-    `${countKinds(targets)}${more ? " 이상" : ""}을 노션 휴지통으로 보냅니다. 휴지통에서 복원할 수 있습니다.`,
-    "공부 가능 시간 설정은 지우지 않습니다.",
-  ];
-  if (targets.length > CLEAR_LIMIT) lines.push(`한 번에 ${CLEAR_LIMIT}건까지만 지워서, 남으면 /clear 를 다시 실행해야 합니다.`);
+  const lines = [`**${CLEAR_LABEL[key]} 삭제 확인**`, `${countKinds(targets)}${more ? " 이상" : ""}을 지웁니다.`];
+  if (targets.some((t) => t.kind !== "시간")) lines.push("과제와 계획은 노션 휴지통으로 이동하며 휴지통에서 복원할 수 있습니다.");
+  if (targets.some((t) => t.kind === "시간")) lines.push("공부 가능 시간은 요일별 시간을 비우고 날짜 예외를 지웁니다. 복원되지 않으니 /schedule 로 다시 넣으십시오.");
+  if (key !== "time" && key !== "all") lines.push("공부 가능 시간 설정은 지우지 않습니다.");
+  if (targets.length > CLEAR_LIMIT) lines.push(`한 번에 ${CLEAR_LIMIT}건까지만 처리해서, 남으면 /clear 를 다시 실행해야 합니다.`);
   return { content: lines.join("\n"), components: actionRows([button("삭제", `cl:yes:${key}`, 4), button("취소", "cl:no")]) };
 }
 
@@ -1205,10 +1217,13 @@ async function clearExecute(env, interaction, key) {
   if (!CLEAR_LABEL[key]) return { content: "잘못된 버튼입니다." };
   const { targets, more } = await collectClearTargets(env, key);
   const batch = targets.slice(0, CLEAR_LIMIT);
-  await inBatches(batch, (t) => notion(env, `pages/${t.id}`, "PATCH", { in_trash: true }));
-  const left = targets.length - batch.length;
-  let note = `삭제 완료: ${countKinds(batch) || "0건"} (휴지통으로 이동).`;
-  if (left > 0 || more) note += ` 남은 항목이 있으니 /clear 를 다시 실행하십시오.`;
+  await inBatches(batch, (t) =>
+    t.action === "reset"
+      ? notion(env, `pages/${t.id}`, "PATCH", { properties: { "가능 시간": { number: null } } })
+      : notion(env, `pages/${t.id}`, "PATCH", { in_trash: true }),
+  );
+  let note = `삭제 완료: ${countKinds(batch) || "0건"}.`;
+  if (targets.length > batch.length || more) note += " 남은 항목이 있으니 /clear 를 다시 실행하십시오.";
   return appendNote(interaction, note);
 }
 
