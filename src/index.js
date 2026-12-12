@@ -2,7 +2,8 @@ const NOTION_VERSION = "2025-09-03";
 const TASKS_DS = "42a60586-8a29-8009-9cf8-000bf01c35a6";
 const AVAIL_DS = "42a60586-8a29-80a7-adcb-000b9849d16e";
 const PLANS_DS = "42c60586-8a29-819c-8704-000bbddeb7da";
-const USER_AGENT = "DiscordBot (https://github.com/1radian/studyflow, 0.5)";
+const USER_AGENT = "DiscordBot (https://github.com/1radian/studyflow, 0.6)";
+const GEMINI_MODEL = "gemini-3.6-flash"; // 환경 변수 GEMINI_MODEL로 바꿀 수 있음
 const PRIORITY = { 높음: 0, 보통: 1, 낮음: 2 };
 const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 const NOTION_CALL_LIMIT = 45; // 무료 플랜 subrequest 50회 제한 대비
@@ -61,7 +62,19 @@ const COMMANDS = [
   },
   { name: "today", description: "오늘 학습 계획" },
   { name: "weekly", description: "오늘부터 7일 학습 계획 초안 생성" },
-  { name: "replan", description: "오늘부터 계획 다시 생성" },
+  {
+    name: "replan",
+    description: "오늘부터 계획 다시 생성",
+    options: [{ type: 5, name: "ai", description: "AI가 계획을 검토해 의견을 덧붙임 (호출 1회 사용)" }],
+  },
+  {
+    name: "analyze",
+    description: "수행평가 안내문 사진/PDF에서 과제를 뽑아 등록 (AI 호출 1회 사용)",
+    options: [
+      { type: 11, name: "file", description: "이미지(png, jpg, webp) 또는 PDF", required: true },
+      text("note", "AI에게 줄 추가 설명 (예: 2학기 국어 자료)", { max_length: 200 }),
+    ],
+  },
   {
     name: "report",
     description: "보고서를 지정 채널로 전송 (자동 보고 테스트용)",
@@ -75,6 +88,7 @@ const HELP_TEXT = [
   "`/schedule` 공부 가능 시간 조회. `day:월 hours:2` 기본 설정, `date:20261225 hours:0` 예외 설정",
   "`/weekly` 7일 계획 초안 | `/replan` 오늘부터 재생성 | `/today` 오늘 계획 (완료 버튼 포함)",
   "`/report` 일일/주간 보고를 채널로 전송 (테스트용)",
+  "`/analyze` 안내문 사진/PDF에서 과제 추출 후 [등록]. `/replan ai:True` 는 AI 검토 의견 추가. AI는 하루 10회, 한 달 100회까지.",
   "날짜는 8자리(20261215), 시간 단위는 hour(30분 = 0.5). `/edit`에서 `없음`을 쓰면 해당 항목 삭제.",
   "계획은 초안이며 [승인]을 눌러야 `/today`에 반영됨. 매일 07:00 일일 보고, 일요일 20:00 주간 초안이 자동 전송됨.",
 ].join("\n");
@@ -174,7 +188,7 @@ const TEXT_FIELDS = { materials: "준비물", criteria: "평가기준" };
 const isClear = (value) => value.trim() === "없음";
 
 // 입력값을 Notion 속성으로 변환한다. 입력하지 않은 항목은 건드리지 않는다.
-async function buildProperties(env, input, { allowClear }) {
+async function buildProperties(env, input, { allowClear, subjects: knownSubjects }) {
   const properties = {};
   const changes = [];
 
@@ -185,7 +199,7 @@ async function buildProperties(env, input, { allowClear }) {
     changes.push(`과제명 ${title}`);
   }
   if (input.subject != null) {
-    const subjects = await subjectNames(env);
+    const subjects = knownSubjects ?? (await subjectNames(env));
     if (!subjects.includes(input.subject)) return { error: `존재하지 않는 과목입니다. 목록에서 고르십시오: ${subjects.join(", ")}` };
     properties["과목"] = { select: { name: input.subject } };
     changes.push(`과목 ${input.subject}`);
@@ -821,6 +835,309 @@ async function runScheduled(env, kind) {
 
 const withBudget = (env) => ({ ...env, budget: { n: 0 } });
 
+// ---------------------------------------------------------------- Gemini (AI)
+
+const AI_DAILY_LIMIT = 10;
+const AI_MONTHLY_LIMIT = 100;
+const MAX_ANALYZE_TASKS = 10;
+const ANALYZE_MIME = ["image/png", "image/jpeg", "image/webp", "application/pdf"];
+const INLINE_FALLBACK_MAX = 1_200_000; // URL 방식이 실패했을 때만 쓰는 직접 전송 상한 (무료 플랜 CPU 제한 때문)
+
+function usageKV(env) {
+  if (!env.USAGE) throw new Error("KV(USAGE) 연결이 없습니다. wrangler.jsonc의 kv_namespaces를 확인하십시오.");
+  return env.USAGE;
+}
+
+// AI 호출 전에 횟수를 먼저 세고, 한도를 넘으면 호출하지 않는다.
+async function reserveAI(env) {
+  const kv = usageKV(env);
+  const today = todayKST();
+  const dayKey = `ai:d:${today}`;
+  const monthKey = `ai:m:${today.slice(0, 7)}`;
+  const [d, m] = await Promise.all([kv.get(dayKey), kv.get(monthKey)]);
+  const day = Number(d ?? 0);
+  const month = Number(m ?? 0);
+  if (day >= AI_DAILY_LIMIT) throw new Error(`오늘 AI 호출 한도(${AI_DAILY_LIMIT}회)를 모두 썼습니다. 내일 다시 시도하십시오.`);
+  if (month >= AI_MONTHLY_LIMIT) throw new Error(`이번 달 AI 호출 한도(${AI_MONTHLY_LIMIT}회)를 모두 썼습니다.`);
+  await Promise.all([
+    kv.put(dayKey, String(day + 1), { expirationTtl: 172800 }),
+    kv.put(monthKey, String(month + 1), { expirationTtl: 3456000 }),
+  ]);
+  return { day: day + 1, month: month + 1, dayKey, monthKey };
+}
+
+// 요청이 실패한 경우(과금 없음)에는 횟수를 돌려놓는다.
+async function refundAI(env, usage) {
+  try {
+    const kv = usageKV(env);
+    await Promise.all([
+      kv.put(usage.dayKey, String(Math.max(0, usage.day - 1)), { expirationTtl: 172800 }),
+      kv.put(usage.monthKey, String(Math.max(0, usage.month - 1)), { expirationTtl: 3456000 }),
+    ]);
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+class GeminiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function geminiMessage(status, detail) {
+  if (status === 429) return "Gemini 호출 한도(무료 티어)에 걸렸습니다. 잠시 후 다시 시도하십시오.";
+  if (status === 401 || status === 403) return "Gemini 키가 거부되었습니다. 키 또는 지역/권한을 확인하십시오.";
+  if (status === 404) return "Gemini 모델을 찾을 수 없습니다. 환경 변수 GEMINI_MODEL의 모델명을 확인하십시오.";
+  const clean = String(detail ?? "").replace(/\s+/g, " ").slice(0, 150);
+  return `Gemini 요청 실패 (${status})${clean ? `: ${clean}` : ""}`;
+}
+
+async function callGemini(env, parts, { schema } = {}) {
+  const key = env.GEMINI_API_KEY?.trim();
+  if (!key) throw new Error("GEMINI_API_KEY 시크릿이 설정되지 않았습니다.");
+  const model = env.GEMINI_MODEL?.trim() || GEMINI_MODEL;
+  const usage = await reserveAI(env);
+
+  let res;
+  try {
+    res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts }],
+        generationConfig: schema ? { responseMimeType: "application/json", responseSchema: schema } : {},
+      }),
+      signal: AbortSignal.timeout(25000),
+    });
+  } catch (error) {
+    await refundAI(env, usage);
+    throw new GeminiError("Gemini 요청 실패 (시간 초과 또는 네트워크 오류).", 0);
+  }
+  if (!res.ok) {
+    await refundAI(env, usage);
+    const body = await res.json().catch(() => null);
+    throw new GeminiError(geminiMessage(res.status, body?.error?.message), res.status);
+  }
+  const data = await res.json();
+  const answer = data.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "";
+  if (!answer.trim()) {
+    const why = data.promptFeedback?.blockReason ?? data.candidates?.[0]?.finishReason ?? "사유 불명";
+    throw new GeminiError(`Gemini가 응답을 비웠습니다 (${why}).`, 200);
+  }
+  return { text: answer, usage };
+}
+
+function toBase64(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}
+
+const nullableString = { type: "STRING", nullable: true };
+const EXTRACT_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    tasks: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          title: { type: "STRING" },
+          subject: nullableString,
+          dueDate: nullableString,
+          presentationDate: nullableString,
+          examDate: nullableString,
+          estimatedHours: { type: "NUMBER", nullable: true },
+          materials: nullableString,
+          criteria: nullableString,
+        },
+        required: ["title"],
+      },
+    },
+  },
+  required: ["tasks"],
+};
+
+const DATE_FULL = /^\d{4}-\d{2}-\d{2}$/;
+const DATE_NO_YEAR = /^\d{2}-\d{2}$/;
+const cleanDate = (v) => (typeof v === "string" && (DATE_FULL.test(v.trim()) || DATE_NO_YEAR.test(v.trim())) ? v.trim() : null);
+const cleanText = (v, max) => (typeof v === "string" && v.trim() ? v.trim().slice(0, max) : null);
+
+// AI가 돌려준 값을 믿지 않고 한 번 걸러낸다.
+function sanitizeExtraction(raw, subjects) {
+  const list = Array.isArray(raw?.tasks) ? raw.tasks : [];
+  const fallback = subjects.includes("기타") ? "기타" : null;
+  const tasks = [];
+  let skipped = 0;
+  for (const item of list) {
+    const title = cleanText(item?.title, 100);
+    const subject = subjects.includes(item?.subject) ? item.subject : fallback;
+    if (!title || !subject) {
+      skipped++;
+      continue;
+    }
+    const hours = typeof item.estimatedHours === "number" && item.estimatedHours >= 0.5 && item.estimatedHours <= 100 ? Math.round(item.estimatedHours * 2) / 2 : null;
+    tasks.push({
+      title,
+      subject,
+      due: cleanDate(item.dueDate),
+      presentation: cleanDate(item.presentationDate),
+      exam: cleanDate(item.examDate),
+      hours,
+      materials: cleanText(item.materials, 1000),
+      criteria: cleanText(item.criteria, 2000),
+    });
+  }
+  if (tasks.length > MAX_ANALYZE_TASKS) skipped += tasks.length - MAX_ANALYZE_TASKS;
+  return { tasks: tasks.slice(0, MAX_ANALYZE_TASKS), skipped };
+}
+
+const needsYear = (tasks) => tasks.some((t) => [t.due, t.presentation, t.exam].some((d) => d && DATE_NO_YEAR.test(d)));
+
+function renderPreview(tasks, skipped, usage, note) {
+  const lines = [`**AI 추출 결과 ${tasks.length}건** (오늘 ${usage.day}/${AI_DAILY_LIMIT}, 이달 ${usage.month}/${AI_MONTHLY_LIMIT})`];
+  tasks.forEach((t, i) => {
+    const info = [
+      t.due && `마감 ${t.due}`,
+      t.presentation && `발표 ${t.presentation}`,
+      t.exam && `평가 ${t.exam}`,
+      t.hours != null ? `예상 ${fmtHours(t.hours)}h` : "예상 시간 없음",
+    ].filter(Boolean);
+    lines.push(`${i + 1}. [${t.subject}] ${t.title} | ${info.join(" | ")}`);
+    if (t.materials) lines.push(`   준비물: ${t.materials.slice(0, 80)}`);
+    if (t.criteria) lines.push(`   평가기준: ${t.criteria.slice(0, 80)}`);
+  });
+  if (skipped) lines.push(`제외 ${skipped}건: 과목/제목 불명확 또는 ${MAX_ANALYZE_TASKS}건 초과`);
+  if (needsYear(tasks)) lines.push("일부 날짜에 연도가 없습니다. 맞는 연도 버튼을 고르십시오. (AI 추측 없음)");
+  if (tasks.some((t) => t.hours == null)) lines.push("예상 시간이 없는 과제는 등록 후 /edit 으로 hours를 넣어야 계획에 반영됩니다.");
+  lines.push("AI 결과는 틀릴 수 있습니다. 날짜와 과목을 확인한 뒤 등록하십시오.");
+  if (note) lines.push(`추가 설명: ${note.slice(0, 100)}`);
+  return clip(lines.join("\n"));
+}
+
+async function analyzeFile(env, input, interaction) {
+  const attachment = interaction.data?.resolved?.attachments?.[input.file];
+  if (!attachment) return "첨부 파일을 읽지 못했습니다. 다시 시도하십시오.";
+  const mime = String(attachment.content_type ?? "").split(";")[0].trim();
+  if (!ANALYZE_MIME.includes(mime)) return "png, jpg, webp 이미지 또는 PDF만 가능합니다.";
+  if ((attachment.size ?? 0) > 15 * 1024 * 1024) return "파일이 15MB를 넘습니다. 줄여서 다시 올리십시오.";
+
+  const subjects = await subjectNames(env);
+  const prompt = [
+    "다음 자료(수행평가/과제/시험/발표 안내)에서 학생이 해야 할 과제를 모두 추출하라.",
+    `과목은 반드시 이 목록 중에서만 고른다: ${subjects.join(", ")}. 맞는 과목이 없으면 null.`,
+    "날짜는 자료에 적힌 대로 'YYYY-MM-DD'로 쓴다. 연도가 자료에 없으면 연도를 추측하지 말고 'MM-DD'로 쓴다. 날짜가 없으면 null.",
+    "estimatedHours는 자료에 소요 시간이 적힌 경우에만 숫자(시간 단위)로 쓰고, 없으면 null. 절대 추측하지 않는다.",
+    "마감일은 dueDate, 발표일은 presentationDate, 평가/시험일은 examDate. 준비물은 materials, 평가 기준은 criteria에 요약한다.",
+    "자료에 없는 내용은 만들지 않는다. 과제가 없으면 빈 배열.",
+    input.note ? `사용자 설명: ${input.note}` : "",
+  ].filter(Boolean).join("\n");
+
+  let result;
+  try {
+    result = await callGemini(env, [{ text: prompt }, { fileData: { mimeType: mime, fileUri: attachment.url } }], { schema: EXTRACT_SCHEMA });
+  } catch (error) {
+    // 주소 방식이 거부되면 작은 파일에 한해 직접 전송으로 한 번 더 시도한다.
+    const small = (attachment.size ?? Infinity) <= INLINE_FALLBACK_MAX;
+    if (!(error instanceof GeminiError) || ![400, 403].includes(error.status) || !small) throw error;
+    const file = await fetch(attachment.url);
+    if (!file.ok) throw error;
+    const data = toBase64(new Uint8Array(await file.arrayBuffer()));
+    result = await callGemini(env, [{ text: prompt }, { inlineData: { mimeType: mime, data } }], { schema: EXTRACT_SCHEMA });
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(result.text);
+  } catch {
+    throw new Error("AI 응답을 해석하지 못했습니다. 다시 시도하십시오.");
+  }
+  const { tasks, skipped } = sanitizeExtraction(parsed, subjects);
+  if (tasks.length === 0) return `추출된 과제가 없습니다. 자료가 선명한지 확인하십시오.${skipped ? ` (제외 ${skipped}건)` : ""}`;
+
+  const id = crypto.randomUUID();
+  await usageKV(env).put(`draft:${id}`, JSON.stringify(tasks), { expirationTtl: 3600 });
+  const year = Number(todayKST().slice(0, 4));
+  const buttons = needsYear(tasks)
+    ? [button(`${year}년으로 등록`, `an:reg:${id}:${year}`, 3), button(`${year + 1}년으로 등록`, `an:reg:${id}:${year + 1}`, 3), button("취소", `an:no:${id}`, 4)]
+    : [button("등록", `an:reg:${id}:0`, 3), button("취소", `an:no:${id}`, 4)];
+  return { content: renderPreview(tasks, skipped, result.usage, input.note), components: actionRows(buttons) };
+}
+
+function resolveDate(value, year) {
+  if (!value) return { date: null };
+  const full = DATE_NO_YEAR.test(value) ? (year ? `${year}-${value}` : null) : value;
+  if (!full || !isValidDate(full)) return { date: null, dropped: "날짜 오류" };
+  if (full < todayKST()) return { date: null, dropped: `${full} 지난 날짜` };
+  return { date: full };
+}
+
+async function registerDraft(env, interaction, id, year) {
+  if (!UUID_RE.test(id)) return { content: "잘못된 버튼입니다." };
+  const kv = usageKV(env);
+  const stored = await kv.get(`draft:${id}`);
+  if (!stored) return appendNote(interaction, "만료되었거나 이미 처리된 초안입니다. /analyze 를 다시 실행하십시오.");
+  await kv.delete(`draft:${id}`); // 두 번 눌러도 중복 등록되지 않도록 먼저 지운다.
+  const tasks = JSON.parse(stored);
+
+  const subjects = await subjectNames(env);
+  const notes = [];
+  let created = 0;
+  const jobs = tasks.map((t) => async () => {
+    const values = { title: t.title, subject: t.subject, priority: "보통", splittable: false };
+    for (const [key, field] of [["due", "마감일"], ["presentation", "발표일"], ["exam", "평가일"]]) {
+      const { date, dropped } = resolveDate(t[key], year);
+      if (date) values[key] = date;
+      else if (t[key]) notes.push(`${t.title}: ${field} 제외 (${dropped ?? "연도 필요"})`);
+    }
+    if (t.hours != null) {
+      values.hours = t.hours;
+      values.remaining = t.hours;
+    }
+    if (t.materials) values.materials = t.materials;
+    if (t.criteria) values.criteria = t.criteria;
+    const { error, properties } = await buildProperties(env, values, { allowClear: false, subjects });
+    if (error) {
+      notes.push(`${t.title}: ${error}`);
+      return;
+    }
+    await notion(env, "pages", "POST", { parent: { type: "data_source_id", data_source_id: TASKS_DS }, properties });
+    created++;
+  });
+  await inBatches(jobs, (job) => job());
+  const tail = notes.length ? `\n${notes.slice(0, 5).join("\n")}` : "";
+  return appendNote(interaction, `등록 완료: ${created}/${tasks.length}건.${tail}`);
+}
+
+async function discardDraft(env, interaction, id) {
+  if (UUID_RE.test(id)) await usageKV(env).delete(`draft:${id}`);
+  return appendNote(interaction, "취소했습니다.");
+}
+
+// /replan ai:True — 계획을 만든 뒤 AI의 짧은 의견만 덧붙인다. 계획 자체는 바꾸지 않는다.
+async function withAiReview(env, result) {
+  if (typeof result === "string" || !result.components?.length) return result;
+  const plan = clip(result.content, 1500);
+  let review;
+  try {
+    const { text: answer } = await callGemini(env, [
+      {
+        text: [
+          "아래는 학습 계획 초안이다. 비현실적인 부분(하루 과부하, 마감 직전 몰림, 과목 편중, 휴식 부족)만 한국어로 최대 3줄로 짧게 지적하고 개선 제안을 덧붙여라.",
+          "계획을 다시 쓰지 말고, 목록 기호 없이 문장으로만 답하라.",
+          plan,
+        ].join("\n\n"),
+      },
+    ]);
+    review = answer.trim().replace(/\s*\n\s*/g, "\n").slice(0, 380);
+  } catch (error) {
+    review = `검토 실패: ${error.message}`.slice(0, 380);
+  }
+  return { ...result, content: `${plan}\n\n**AI 검토**\n${review}` };
+}
+
 // ---------------------------------------------------------------- 디스코드 응답
 
 async function runAndReply(interaction, job, { component = false } = {}) {
@@ -852,6 +1169,11 @@ function componentJob(env, interaction) {
   if (kind === "no") return () => discardDrafts(env, interaction);
   if (kind === "cancel") return () => appendNote(interaction, "취소했습니다.");
   if (kind === "pd") return () => completePlanEntry(env, rest[0]);
+  if (kind === "an") {
+    if (rest[0] === "reg") return () => registerDraft(env, interaction, rest[1], Number(rest[2]) || 0);
+    if (rest[0] === "no") return () => discardDraft(env, interaction, rest[1]);
+    return null;
+  }
   if (kind === "gen") {
     const [mode, start, force] = rest;
     if (!["edf", "priority", "overload"].includes(mode) || !isValidDate(start)) return null;
@@ -908,7 +1230,11 @@ async function handleInteraction(request, env, ctx) {
     schedule: () => setSchedule(jobEnv, input),
     today: () => todayView(jobEnv),
     weekly: () => weeklyFlow(jobEnv, { start: today, force: false }),
-    replan: () => weeklyFlow(jobEnv, { start: today, force: true }),
+    replan: async () => {
+      const result = await weeklyFlow(jobEnv, { start: today, force: true });
+      return input.ai ? withAiReview(jobEnv, result) : result;
+    },
+    analyze: () => analyzeFile(jobEnv, input, interaction),
     report: async () => {
       await runScheduled(jobEnv, input.kind === "주간" ? "weekly" : "daily");
       return `${input.kind} 보고를 채널로 전송했습니다.`;
