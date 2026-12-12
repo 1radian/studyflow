@@ -2,8 +2,8 @@ const NOTION_VERSION = "2025-09-03";
 const TASKS_DS = "42a60586-8a29-8009-9cf8-000bf01c35a6";
 const AVAIL_DS = "42a60586-8a29-80a7-adcb-000b9849d16e";
 const PLANS_DS = "42c60586-8a29-819c-8704-000bbddeb7da";
-const USER_AGENT = "DiscordBot (https://github.com/1radian/studyflow, 0.6)";
-const GEMINI_MODEL = "gemini-3.6-flash"; // 환경 변수 GEMINI_MODEL로 바꿀 수 있음
+const USER_AGENT = "DiscordBot (https://github.com/1radian/studyflow, 0.7)";
+const GEMINI_MODEL = "gemini-3.8-flash"; // 환경 변수 GEMINI_MODEL로 바꿀 수 있음
 const PRIORITY = { 높음: 0, 보통: 1, 낮음: 2 };
 const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 const NOTION_CALL_LIMIT = 45; // 무료 플랜 subrequest 50회 제한 대비
@@ -77,7 +77,7 @@ const COMMANDS = [
   },
   {
     name: "report",
-    description: "보고서를 지정 채널로 전송 (자동 보고 테스트용)",
+    description: "일일/주간 보고를 현재 채널에 전송 (자동 보고 미리보기)",
     options: [text("kind", "종류", { required: true, choices: choices("일일", "주간") })],
   },
 ];
@@ -87,10 +87,10 @@ const HELP_TEXT = [
   "`/add` 과제 등록 | `/edit` 과제 수정 | `/done` 완료 처리 | `/tasks` 미완료 목록",
   "`/schedule` 공부 가능 시간 조회. `day:월 hours:2` 기본 설정, `date:20261225 hours:0` 예외 설정",
   "`/weekly` 7일 계획 초안 | `/replan` 오늘부터 재생성 | `/today` 오늘 계획 (완료 버튼 포함)",
-  "`/report` 일일/주간 보고를 채널로 전송 (테스트용)",
+  "`/report` 일일/주간 보고를 지금 채널에 전송 (자동 보고 미리보기)",
   "`/analyze` 안내문 사진/PDF에서 과제 추출 후 [등록]. `/replan ai:True` 는 AI 검토 의견 추가. AI는 하루 10회, 한 달 100회까지.",
   "날짜는 8자리(20261215), 시간 단위는 hour(30분 = 0.5). `/edit`에서 `없음`을 쓰면 해당 항목 삭제.",
-  "계획은 초안이며 [승인]을 눌러야 `/today`에 반영됨. 매일 07:00 일일 보고, 일요일 20:00 주간 초안이 자동 전송됨.",
+  "계획은 초안이며 [승인]을 눌러야 `/today`에 반영됨. 자동 보고(매일 07:00 일일, 일요일 20:00 주간 초안)는 시크릿 DISCORD_CHANNEL_ID 채널로 전송됨.",
 ].join("\n");
 
 function hexToBytes(hex) {
@@ -109,18 +109,23 @@ async function verifyDiscord(request, body, publicKey) {
 }
 
 async function syncCommands(env) {
-  const url = `https://discord.com/api/v10/applications/${env.DISCORD_APP_ID.trim()}/guilds/${env.DISCORD_GUILD_ID.trim()}/commands`;
-  const res = await fetch(url, {
+  const base = `https://discord.com/api/v10/applications/${env.DISCORD_APP_ID.trim()}`;
+  const headers = {
+    Authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}`,
+    "Content-Type": "application/json",
+    "User-Agent": USER_AGENT,
+  };
+  const res = await fetch(`${base}/guilds/${env.DISCORD_GUILD_ID.trim()}/commands`, {
     method: "PUT",
-    headers: {
-      Authorization: `Bot ${env.DISCORD_BOT_TOKEN.trim()}`,
-      "Content-Type": "application/json",
-      "User-Agent": USER_AGENT,
-    },
+    headers,
     body: JSON.stringify(COMMANDS),
   });
   if (!res.ok) throw new Error(`명령어 동기화 실패 (${res.status})`);
-  return `pong. 명령어 ${COMMANDS.length}개 동기화 완료.`;
+
+  // 예전 봇이 남긴 전역 명령어(/whoami 등) 제거
+  const cleared = await fetch(`${base}/commands`, { method: "PUT", headers, body: "[]" });
+  const note = cleared.ok ? "" : " 전역 명령어 정리는 실패함.";
+  return `pong. 명령어 ${COMMANDS.length}개 동기화 완료.${note}`;
 }
 
 async function notion(env, path, method = "GET", body) {
@@ -813,9 +818,9 @@ async function dailyReport(env) {
   return { content: clip(content), components: view.components ?? [] };
 }
 
-async function postToChannel(env, { content, components = [] }) {
-  const channel = env.DISCORD_CHANNEL_ID?.trim();
-  if (!channel) throw new Error("DISCORD_CHANNEL_ID 시크릿이 설정되지 않았습니다.");
+async function postToChannel(env, { content, components = [] }, channelId) {
+  const channel = String(channelId ?? env.DISCORD_CHANNEL_ID ?? "").trim();
+  if (!channel) throw new Error("전송할 채널이 없습니다.");
   const res = await fetch(`https://discord.com/api/v10/channels/${channel}/messages`, {
     method: "POST",
     headers: {
@@ -828,9 +833,15 @@ async function postToChannel(env, { content, components = [] }) {
   if (!res.ok) throw new Error(`채널 전송 실패 (${res.status}). 채널 ID와 봇 권한을 확인하십시오.`);
 }
 
-async function runScheduled(env, kind) {
+// channelId를 주면 그 채널로, 없으면 시크릿 DISCORD_CHANNEL_ID 채널로 보낸다. 둘 다 없으면 자동 보고는 건너뛴다.
+async function runScheduled(env, kind, channelId) {
+  if (!channelId && !env.DISCORD_CHANNEL_ID?.trim()) {
+    console.log("DISCORD_CHANNEL_ID가 없어 자동 보고를 건너뜀");
+    return false;
+  }
   const result = kind === "weekly" ? await weeklyFlow(env, { start: addDays(todayKST(), 1), force: false }) : await dailyReport(env);
-  await postToChannel(env, typeof result === "string" ? { content: result } : result);
+  await postToChannel(env, typeof result === "string" ? { content: result } : result, channelId);
+  return true;
 }
 
 const withBudget = (env) => ({ ...env, budget: { n: 0 } });
@@ -1236,8 +1247,8 @@ async function handleInteraction(request, env, ctx) {
     },
     analyze: () => analyzeFile(jobEnv, input, interaction),
     report: async () => {
-      await runScheduled(jobEnv, input.kind === "주간" ? "weekly" : "daily");
-      return `${input.kind} 보고를 채널로 전송했습니다.`;
+      const sent = await runScheduled(jobEnv, input.kind === "주간" ? "weekly" : "daily", interaction.channel_id);
+      return sent ? `${input.kind} 보고를 이 채널에 전송했습니다.` : "전송할 채널을 알 수 없습니다.";
     },
   };
   const job = interaction.type === 2 && jobs[interaction.data.name];
