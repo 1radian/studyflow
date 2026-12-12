@@ -1259,7 +1259,7 @@ export default {
 
   // wrangler.jsonc의 cron 설정에 따라 실행된다. (UTC 기준)
   async scheduled(event, env, ctx) {
-    const kind = event.cron === "0 11 * * 0" ? "weekly" : "daily";
+    const kind = /^0 11 /.test(String(event.cron)) ? "weekly" : "daily"; // 11:00 UTC 일요일 = 한국 20:00
     ctx.waitUntil(
       runScheduled(withBudget(env), kind).catch(async (error) => {
         console.error(error);
