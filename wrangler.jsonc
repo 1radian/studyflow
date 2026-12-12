@@ -2,8 +2,14 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "studyflow",
   "main": "src/index.js",
-  "compatibility_date": "2026-11-28",
+  "compatibility_date": "2026-11-01",
   "triggers": {
     "crons": ["0 22 * * *", "0 11 * * 0"]
-  }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "USAGE",
+      "id": "12335d7bed094f3280f2bdeb49a5347c"
+    }
+  ]
 }
